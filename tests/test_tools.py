@@ -90,7 +90,12 @@ async def test_book_acepta_propuesta_manual_sin_slot_previamente_ofrecido(runtim
     bookings = respx_mock.post(f"{CRM_URL}/api/bot/bookings").mock(
         return_value=httpx.Response(
             201,
-            json={"booking": {"id": "bk_mirror"}, "label": "demà a les 10:00"},
+            json={
+                "bookingId": "bk_mirror",
+                "meetingLink": None,
+                "linkPending": False,
+                "label": "demà a les 10:00",
+            },
         )
     )
     agenda = respx_mock.post(
