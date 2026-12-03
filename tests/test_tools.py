@@ -86,11 +86,20 @@ async def test_book_acepta_propuesta_manual_sin_slot_previamente_ofrecido(runtim
     runtime, ctx, conv = runtime_y_ctx
     ctx.settings.agenda_base_url = "https://agenda.test"
     ctx.settings.phase6_api_token = "t" * 32
+    runtime._crm_context = {"contact": {"ficha": {"agendaRequestId": "req_1"}}}
     bookings = respx_mock.post(f"{CRM_URL}/api/bot/bookings").mock(
-        return_value=httpx.Response(201, json={"bookingId": "bk-manual", "label": "demà a les 10:00"})
+        return_value=httpx.Response(
+            201,
+            json={"booking": {"id": "bk_mirror"}, "label": "demà a les 10:00"},
+        )
     )
-    agenda = respx_mock.post("https://agenda.test/api/whatsapp/requests").mock(
-        return_value=httpx.Response(201, json={"ok": True})
+    agenda = respx_mock.post(
+        "https://agenda.test/api/whatsapp/requests/req_1/accepted"
+    ).mock(
+        return_value=httpx.Response(200, json={
+            "requestId": "req_1", "jobId": "job_1",
+            "startUtc": "2026-07-20T17:00:00Z", "endUtc": "2026-07-20T17:30:00Z",
+        })
     )
     respx_mock.put(f"{CRM_URL}/api/bot/ficha").mock(
         return_value=httpx.Response(200, json={})
@@ -106,16 +115,81 @@ async def test_book_acepta_propuesta_manual_sin_slot_previamente_ofrecido(runtim
     assert result["ok"] is True
     assert runtime.booked is True
     assert bookings.call_count == 1
+    assert agenda.call_count == 1
+    agenda_payload = json.loads(agenda.calls[0].request.content)
+    assert agenda_payload == {
+        "sourceEventId": f"vocero:{CRM_CONV_ID}:{SLOT_ISO}",
+        "startUtc": SLOT_ISO,
+    }
     booking_payload = json.loads(bookings.calls[0].request.content)
     assert booking_payload == {
         "conversationId": CRM_CONV_ID,
-        "startUtc": SLOT_ISO,
+        "startUtc": "2026-07-20T17:00:00Z",
         "reminderConsent": False,
+        "agendaRequestId": "req_1",
     }
-    assert agenda.call_count == 1
-    agenda_payload = json.loads(agenda.calls[0].request.content)
-    assert agenda_payload["workType"] == "Petició de servei"
+    assert runtime.booking_confirmation["reminder_consent"] is True
     assert await ctx.store.get_offered_slots(conv.id) == []
+
+
+async def test_manual_aceptacion_agenda_con_espejo_crm_fallido_no_confirma(runtime_y_ctx, respx_mock):
+    runtime, ctx, _ = runtime_y_ctx
+    ctx.settings.agenda_base_url = "https://agenda.test"
+    ctx.settings.phase6_api_token = "t" * 32
+    runtime._crm_context = {"contact": {"ficha": {"agendaRequestId": "req_1"}}}
+    agenda = respx_mock.post(
+        "https://agenda.test/api/whatsapp/requests/req_1/accepted"
+    ).mock(return_value=httpx.Response(200, json={
+        "requestId": "req_1", "jobId": "job_1", "startUtc": SLOT_ISO,
+    }))
+    bookings = respx_mock.post(f"{CRM_URL}/api/bot/bookings").mock(
+        return_value=httpx.Response(503)
+    )
+
+    result = await runtime.execute(
+        "book_session",
+        {"start_utc": SLOT_ISO, "dia_confirmado": "sí", "manual_proposal": True},
+    )
+
+    assert result["error"] == "agenda_accepted_crm_mirror_failed"
+    assert agenda.call_count == bookings.call_count == 1
+    assert runtime.booked is False
+    assert runtime.booking_confirmation is None
+    assert runtime.handoff_reason == "error"
+
+
+async def test_peticion_agenda_vinculada_sin_manual_va_a_equipo(runtime_y_ctx, respx_mock):
+    runtime, _, _ = runtime_y_ctx
+    runtime._crm_context = {"contact": {"ficha": {"agendaRequestId": "req_1"}}}
+    bookings = respx_mock.post(f"{CRM_URL}/api/bot/bookings")
+    result = await runtime.execute(
+        "book_session", {"start_utc": SLOT_ISO, "dia_confirmado": "sí"}
+    )
+    assert result["error"] == "agenda_request_requires_team"
+    assert bookings.call_count == 0
+    assert runtime.handoff_reason == "modelo"
+
+
+async def test_manual_sin_hora_canonica_no_crea_espejo_crm(runtime_y_ctx, respx_mock):
+    runtime, ctx, _ = runtime_y_ctx
+    ctx.settings.agenda_base_url = "https://agenda.test"
+    ctx.settings.phase6_api_token = "t" * 32
+    runtime._crm_context = {"contact": {"ficha": {"agendaRequestId": "req_1"}}}
+    respx_mock.post(
+        "https://agenda.test/api/whatsapp/requests/req_1/accepted"
+    ).mock(return_value=httpx.Response(200, json={"requestId": "req_1", "jobId": "job_1"}))
+    bookings = respx_mock.post(f"{CRM_URL}/api/bot/bookings")
+
+    result = await runtime.execute(
+        "book_session",
+        {"start_utc": SLOT_ISO, "dia_confirmado": "sí", "manual_proposal": True},
+    )
+
+    assert result["error"] == "agenda_acceptance_missing_canonical_time"
+    assert bookings.call_count == 0
+    assert runtime.booked is False
+    assert runtime.booking_confirmation is None
+    assert runtime.handoff_reason == "error"
 
 
 async def test_book_rebut_proposta_manual_incompleta(runtime_y_ctx, respx_mock):
@@ -129,6 +203,19 @@ async def test_book_rebut_proposta_manual_incompleta(runtime_y_ctx, respx_mock):
     )
     assert result == {"ok": False, "error": "confirmacion_manual_incompleta"}
     assert bookings.call_count == 0
+
+
+async def test_book_proposta_manual_exige_request_id_original(runtime_y_ctx, respx_mock):
+    runtime, _, _ = runtime_y_ctx
+    bookings = respx_mock.post(f"{CRM_URL}/api/bot/bookings")
+    accepted = respx_mock.post("https://agenda.test/api/whatsapp/requests/req_1/accepted")
+    result = await runtime.execute(
+        "book_session",
+        {"start_utc": SLOT_ISO, "dia_confirmado": "sí", "manual_proposal": True},
+    )
+    assert result == {"ok": False, "error": "agenda_request_id_required"}
+    assert bookings.call_count == 0
+    assert accepted.call_count == 0
 
 
 async def test_booking_confirmation_includes_authoritative_meeting_link(runtime_y_ctx):
@@ -262,6 +349,9 @@ async def test_create_agenda_request_manda_los_cinco_datos(runtime_y_ctx, respx_
     route = respx_mock.post(f"{CRM_URL}/api/bot/agenda-request").mock(
         return_value=httpx.Response(200, json={"requestId": "req_1"})
     )
+    ficha_route = respx_mock.put(f"{CRM_URL}/api/bot/ficha").mock(
+        return_value=httpx.Response(200, json={})
+    )
     result = await runtime.execute(
         "create_agenda_request",
         {
@@ -280,6 +370,8 @@ async def test_create_agenda_request_manda_los_cinco_datos(runtime_y_ctx, respx_
     assert body["address"] == "Carrer Major 1"
     assert body["workType"] == "Reparació"
     assert body["description"] == "La caldera perd aigua."
+    ficha_body = json.loads(ficha_route.calls[0].request.content)
+    assert ficha_body["ficha"] == {"agendaRequestId": "req_1"}
     assert runtime.agenda_request_succeeded is True
 
 

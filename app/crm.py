@@ -429,16 +429,24 @@ class CrmClient:
         return True if resultado is None else resultado
 
     async def create_booking(
-        self, conversation_id: str, start_utc: str, *, reminder_consent: bool = False
+        self,
+        conversation_id: str,
+        start_utc: str,
+        *,
+        reminder_consent: bool = False,
+        agenda_request_id: str | None = None,
     ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "conversationId": conversation_id,
+            "startUtc": start_utc,
+            "reminderConsent": reminder_consent,
+        }
+        if agenda_request_id is not None:
+            payload["agendaRequestId"] = agenda_request_id
         resp = await self._request(
             "POST",
             "/api/bot/bookings",
-            json={
-                "conversationId": conversation_id,
-                "startUtc": start_utc,
-                "reminderConsent": reminder_consent,
-            },
+            json=payload,
         )
         if resp.status_code == 409:
             raise _booking_conflict(resp)

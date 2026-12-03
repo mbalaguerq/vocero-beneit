@@ -593,6 +593,9 @@ class ToolRuntime:
         except CrmError:
             self.agenda_request_failed = True
             return {"ok": False, "error": "crm_error", "detalle": "no se pudo registrar la petición"}
+        await self._ctx.crm.put_ficha(
+            self._crm_conv_id, {"agendaRequestId": result["requestId"]}
+        )
         self.agenda_request_succeeded = True
         return {
             "ok": True,
@@ -915,10 +918,15 @@ class ToolRuntime:
         }
 
     async def _book_session(self, args: dict[str, Any]) -> dict[str, Any]:
-        if args.get("manual_proposal") is True:
+        manual_proposal = args.get("manual_proposal") is True
+        if manual_proposal:
             wanted = _parse_utc(str(args.get("start_utc") or ""))
             if wanted is None or not str(args.get("dia_confirmado") or "").strip():
                 return {"ok": False, "error": "confirmacion_manual_incompleta"}
+            ficha = ((self._crm_context.get("contact") or {}).get("ficha") or {})
+            request_id = str(ficha.get("agendaRequestId") or "").strip()
+            if not request_id:
+                return {"ok": False, "error": "agenda_request_id_required"}
             chosen = OfferedSlot(
                 conversation_id=self._conv.id,
                 start_utc=wanted,
@@ -926,40 +934,96 @@ class ToolRuntime:
                 label=str(args.get("dia_confirmado") or "")[:160],
             )
         else:
+            ficha = ((self._crm_context.get("contact") or {}).get("ficha") or {})
+            if str(ficha.get("agendaRequestId") or "").strip():
+                self.handoff_reason = "modelo"
+                return {
+                    "ok": False,
+                    "error": "agenda_request_requires_team",
+                    "detalle": (
+                        "Esta petición ya está en la Agenda. No reserves por separado; "
+                        "el equipo debe gestionar la propuesta y asignar la visita."
+                    ),
+                }
             chosen, error = await self._resolve_offered(args, "book_session")
             if error is not None or chosen is None:
                 return error or {"ok": False, "error": "slot_no_ofrecido"}
         result: dict[str, Any] = {}
-        try:
-            consent = args.get("recordatorios_aceptados") is True
-            result = await self._ctx.crm.create_booking(
-                self._crm_conv_id,
+        if manual_proposal:
+            result = await AgendaBridge(
+                self._ctx.settings.agenda_base_url,
+                self._ctx.settings.phase6_api_token,
+            ).accept_request(
+                request_id,
+                f"vocero:{self._crm_conv_id}:{_iso_z(chosen.start_utc)}",
                 _iso_z(chosen.start_utc),
-                reminder_consent=consent,
-            )
-        except SlotTaken as exc:
-            # El slot se ocupó entre oferta y elección: alternativas frescas.
-            fresh = _slots_from_payload(self._conv.id, exc.slots)
-            await self._ctx.store.replace_offered_slots(self._conv.id, fresh)
-            return {
-                "ok": False,
-                "error": "slot_taken",
-                "detalle": "ese horario se acaba de ocupar; discúlpate breve y ofrece estas alternativas",
-                "slots": _slots_for_llm(fresh),
-            }
-        except SlotNotOffered as exc:
-            return await self._resync_offer(exc, "book_session")
-        except AgendaUnavailable:
-            return self._sin_agenda()
+            ) or {}
+            if not result:
+                return {"ok": False, "error": "agenda_acceptance_failed"}
+            canonical_start = result.get("startUtc")
+            canonical_dt = _parse_utc(str(canonical_start or ""))
+            if canonical_dt is None:
+                self.handoff_reason = "error"
+                return {
+                    "ok": False,
+                    "error": "agenda_acceptance_missing_canonical_time",
+                    "detalle": (
+                        "La Agenda aceptó la propuesta, pero no devolvió la hora "
+                        "canónica. El equipo debe revisarlo; no confirmes que quedó completa."
+                    ),
+                }
+            try:
+                result = await self._ctx.crm.create_booking(
+                    self._crm_conv_id,
+                    str(canonical_start),
+                    agenda_request_id=request_id,
+                )
+            except CrmError as exc:
+                logger.warning("tools: Agenda acceptada; falló el espejo D-1 del CRM: %s", exc)
+                self.handoff_reason = "error"
+                return {
+                    "ok": False,
+                    "error": "agenda_accepted_crm_mirror_failed",
+                    "detalle": (
+                        "La Agenda aceptó la propuesta, pero no se pudo completar su "
+                        "registro de recordatorio. El equipo debe revisarlo; no confirmes "
+                        "que todo quedó completado."
+                    ),
+                }
+        else:
+            try:
+                consent = args.get("recordatorios_aceptados") is True
+                result = await self._ctx.crm.create_booking(
+                    self._crm_conv_id,
+                    _iso_z(chosen.start_utc),
+                    reminder_consent=consent,
+                )
+            except SlotTaken as exc:
+                # El slot se ocupó entre oferta y elección: alternativas frescas.
+                fresh = _slots_from_payload(self._conv.id, exc.slots)
+                await self._ctx.store.replace_offered_slots(self._conv.id, fresh)
+                return {
+                    "ok": False,
+                    "error": "slot_taken",
+                    "detalle": "ese horario se acaba de ocupar; discúlpate breve y ofrece estas alternativas",
+                    "slots": _slots_for_llm(fresh),
+                }
+            except SlotNotOffered as exc:
+                return await self._resync_offer(exc, "book_session")
+            except AgendaUnavailable:
+                return self._sin_agenda()
         await self._ctx.store.clear_offered_slots(self._conv.id)
         self.booked = True
-        await self._replicate_booking_to_agenda(chosen, result)
+        if not manual_proposal:
+            await self._replicate_booking_to_agenda(chosen, result)
         meeting_url, link_pending = _meeting(result)
         self.booking_confirmation = {
             "label": chosen.label or result.get("label"),
             "meeting_url": meeting_url,
             "link_pending": link_pending,
-            "reminder_consent": bool(result.get("reminderConsent", False)),
+            "reminder_consent": (
+                True if manual_proposal else bool(result.get("reminderConsent", False))
+            ),
         }
         try:
             await self._ctx.crm.put_ficha(

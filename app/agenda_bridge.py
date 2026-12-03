@@ -38,3 +38,29 @@ class AgendaBridge:
         finally:
             if own_client:
                 await client.aclose()
+
+    async def accept_request(
+        self, request_id: str, source_event_id: str, start_utc: str
+    ) -> dict[str, Any] | None:
+        if not self.base_url or not self.token:
+            logger.warning("agenda bridge no configurat; acceptació conservada al CRM")
+            return None
+        own_client = self._client is None
+        client = self._client or httpx.AsyncClient(timeout=10.0)
+        try:
+            response = await client.post(
+                f"{self.base_url}/api/whatsapp/requests/{request_id}/accepted",
+                json={"sourceEventId": source_event_id, "startUtc": start_utc},
+                headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
+            )
+            if response.status_code not in (200, 201):
+                logger.error("agenda bridge accept HTTP %s", response.status_code)
+                return None
+            data = response.json()
+            return data if isinstance(data, dict) else None
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.error("agenda bridge accept error: %s", exc)
+            return None
+        finally:
+            if own_client:
+                await client.aclose()
