@@ -313,6 +313,20 @@ export async function applyReminderResponse(input: {
     ))).returning({ id: schema.bookingReminder.id });
     return { action, idempotent: inserted.length === 0 };
   }
+  if (row.booking.agendaRequestId && (action === "cancel" || action === "reschedule")) {
+    if (!row.booking.conversationId) {
+      throw new ReminderError("not_ready", "Se requiere handoff para gestionar esta petición en la Agenda");
+    }
+    const now = new Date();
+    await getDb().update(schema.conversation).set({
+      aiEnabled: false, handoffAt: now, handoffReason: "cliente", updatedAt: now,
+    }).where(and(
+      eq(schema.conversation.organizationId, input.organizationId),
+      eq(schema.conversation.id, row.booking.conversationId),
+      sql`${schema.conversation.handoffAt} is null`
+    ));
+    return { action: "handoff", idempotent: true, pending: false };
+  }
   if (action === "cancel") {
     const idempotent = row.booking.status === "cancelada";
     if (!idempotent) {

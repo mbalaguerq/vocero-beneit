@@ -47,6 +47,7 @@ export type BookingErrorCode =
   | "slot_taken"
   | "slot_not_offered"
   | "not_found"
+  | "conflict"
   | "invalid";
 
 export class BookingError extends Error {
@@ -78,6 +79,107 @@ export type BookingResult = {
   linkPending: boolean;
   label: string;
 };
+
+/** Ancora local una petición ya aceptada por la Agenda externa. */
+export async function mirrorAgendaRequestBooking(input: {
+  organizationId: string;
+  conversationId: string;
+  agendaRequestId: string;
+  startUtc: string;
+}): Promise<BookingResult> {
+  if (!input.agendaRequestId.trim() || Number.isNaN(Date.parse(input.startUtc))) {
+    throw new BookingError("invalid", "Petición o instante inválido");
+  }
+
+  const db = getDb();
+  const conversations = await db
+    .select({ contactId: schema.conversation.contactId })
+    .from(schema.conversation)
+    .where(scoped(schema.conversation.organizationId, input.organizationId,
+      eq(schema.conversation.id, input.conversationId)))
+    .limit(1);
+  const conversation = conversations[0];
+  if (!conversation) throw new BookingError("not_found", "Conversación no encontrada");
+
+  const contacts = await db.select({ id: schema.contact.id, name: schema.contact.name })
+    .from(schema.contact)
+    .where(scoped(schema.contact.organizationId, input.organizationId,
+      eq(schema.contact.id, conversation.contactId)))
+    .limit(1);
+  const contact = contacts[0];
+  if (!contact) throw new BookingError("not_found", "Contacto no encontrado");
+
+  const existing = await db.select().from(schema.booking).where(scoped(
+    schema.booking.organizationId, input.organizationId,
+    eq(schema.booking.agendaRequestId, input.agendaRequestId)
+  )).limit(1);
+  if (existing[0]) {
+    const booking = existing[0] as BookingRow;
+    if (
+      booking.conversationId !== input.conversationId ||
+      booking.scheduledAt.getTime() !== new Date(input.startUtc).getTime()
+    ) {
+      throw new BookingError("conflict", "La petición de Agenda ya está vinculada a otra conversación u horario");
+    }
+    await ensureMirrorReminder(input.organizationId, booking);
+    return resultForMirror(booking);
+  }
+
+  const settings = await getSettings(input.organizationId);
+  let booking: BookingRow;
+  try {
+    const inserted = await db.insert(schema.booking).values({
+      id: newId("booking"), organizationId: input.organizationId,
+      kind: "session", source: "ai", contactId: contact.id,
+      conversationId: input.conversationId, scheduledAt: new Date(input.startUtc),
+      durationMinutes: settings.slotMinutes, connector: null, isTest: false,
+      agendaRequestId: input.agendaRequestId,
+    }).returning();
+    booking = inserted[0]!;
+  } catch (err) {
+    if (!isUniqueViolation(err)) throw err;
+    const duplicate = await db.select().from(schema.booking).where(scoped(
+      schema.booking.organizationId, input.organizationId,
+      eq(schema.booking.agendaRequestId, input.agendaRequestId)
+    )).limit(1);
+    if (!duplicate[0]) throw err;
+    const booking = duplicate[0] as BookingRow;
+    if (
+      booking.conversationId !== input.conversationId ||
+      booking.scheduledAt.getTime() !== new Date(input.startUtc).getTime()
+    ) {
+      throw new BookingError("conflict", "La petición de Agenda ya está vinculada a otra conversación u horario");
+    }
+    await ensureMirrorReminder(input.organizationId, booking);
+    return resultForMirror(booking);
+  }
+
+  await scheduleReminder({ organizationId: input.organizationId, bookingId: booking.id,
+    scheduledAt: booking.scheduledAt });
+  return resultForMirror(booking);
+}
+
+async function ensureMirrorReminder(organizationId: string, booking: BookingRow): Promise<void> {
+  const reminders = await getDb().select({ id: schema.bookingReminder.id })
+    .from(schema.bookingReminder)
+    .where(and(
+      eq(schema.bookingReminder.organizationId, organizationId),
+      eq(schema.bookingReminder.bookingId, booking.id),
+      eq(schema.bookingReminder.type, "d1")
+    ))
+    .limit(1);
+  // scheduleReminder uses an upsert, so a concurrent missing-row repair is
+  // safe. Existing rows must not be reset (sent/cancelled or confirmations).
+  if (reminders.length === 0) {
+    await scheduleReminder({ organizationId, bookingId: booking.id,
+      scheduledAt: booking.scheduledAt });
+  }
+}
+
+function resultForMirror(booking: BookingRow): BookingResult {
+  return { booking, meetingLink: null, linkPending: false,
+    label: booking.scheduledAt.toISOString() };
+}
 
 /** Cuántas alternativas se devuelven cuando el hueco se ocupó. */
 const FRESH_ALTERNATIVES = 3;
@@ -422,6 +524,9 @@ export async function rescheduleForConversation(input: {
   const target = rows[0];
   if (!target) {
     throw new BookingError("not_found", "No hay una cita activa que mover");
+  }
+  if (target.agendaRequestId) {
+    throw new BookingError("invalid", "Esta cita pertenece a la Agenda; se requiere handoff para reprogramarla");
   }
 
   const result = await rescheduleBooking({

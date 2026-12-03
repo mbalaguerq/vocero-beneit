@@ -4,6 +4,7 @@ import { requireBotKey, resolveInstanceOrg } from "@/server/bot/auth";
 import { agendaDisabledResponse, agendaEnabled } from "@/server/agenda/flag";
 import {
   createSessionBooking,
+  mirrorAgendaRequestBooking,
   rescheduleForConversation,
 } from "@/server/agenda/service";
 import { bookingErrorResponse, bookingPayload } from "@/server/agenda/http";
@@ -27,6 +28,7 @@ const createSchema = z.object({
   conversationId: z.string().min(1),
   startUtc: z.string().min(1),
   notes: z.string().nullish(),
+  agendaRequestId: z.string().trim().min(1).optional(),
 });
 
 const rescheduleSchema = z.object({
@@ -42,6 +44,15 @@ export async function POST(req: Request) {
   if (!body.ok) return body.response;
 
   try {
+    if (body.data.agendaRequestId) {
+      const result = await mirrorAgendaRequestBooking({
+        organizationId: gate.organizationId,
+        conversationId: body.data.conversationId,
+        agendaRequestId: body.data.agendaRequestId,
+        startUtc: body.data.startUtc,
+      });
+      return Response.json(bookingPayload(result), { status: 201 });
+    }
     const result = await createSessionBooking({
       organizationId: gate.organizationId,
       conversationId: body.data.conversationId,

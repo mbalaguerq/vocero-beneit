@@ -42,11 +42,17 @@ export function bookingErrorStatus(code: BookingError["code"]): number {
   switch (code) {
     case "not_found":
       return 404;
+    case "conflict":
+      return 409;
     case "invalid":
       return 422;
     case "slot_taken":
     case "slot_not_offered":
       return 409;
+    default: {
+      const exhaustive: never = code;
+      return exhaustive;
+    }
   }
 }
 

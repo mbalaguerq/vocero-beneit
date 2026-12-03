@@ -858,6 +858,7 @@ export const booking = pgTable(
     linkPending: boolean("link_pending").notNull().default(false),
     /** Conversación del Laboratorio: jamás llama a un conector real. */
     isTest: boolean("is_test").notNull().default(false),
+    agendaRequestId: text("agenda_request_id"),
     notes: text("notes"),
     createdAt: timestamp("created_at").notNull().defaultNow(),
     updatedAt: timestamp("updated_at").notNull().defaultNow(),
@@ -876,8 +877,11 @@ export const booking = pgTable(
     uniqueIndex("booking_org_active_slot_uq")
       .on(t.organizationId, t.scheduledAt)
       .where(
-        sql`${t.status} in ('agendada','realizada') and ${t.isTest} = false`
+        sql`${t.status} in ('agendada','realizada') and ${t.isTest} = false and ${t.agendaRequestId} is null`
       ),
+    uniqueIndex("booking_org_agenda_request_uq")
+      .on(t.organizationId, t.agendaRequestId)
+      .where(sql`${t.agendaRequestId} is not null`),
   ]
 );
 
